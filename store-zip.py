@@ -1144,6 +1144,84 @@ def apply_timestamp(target: Path, mtime: float) -> None:
 
 
 # ============================================================
+# 出力ファイルのアクセス権正規化（Windows）
+# ============================================================
+def _is_local_acl_volume(path: Path) -> bool:
+    """ローカルの NTFS / ReFS 上にあるパスかを返す。"""
+    if sys.platform != "win32":
+        return False
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        volume_path = ctypes.create_unicode_buffer(32768)
+        if not kernel32.GetVolumePathNameW(str(path), volume_path, len(volume_path)):
+            return False
+
+        # NAS やマップ済みネットワークドライブは、コピー先側の ACL に任せる。
+        if kernel32.GetDriveTypeW(volume_path.value) == 4:  # DRIVE_REMOTE
+            return False
+
+        fs_name = ctypes.create_unicode_buffer(32)
+        if not kernel32.GetVolumeInformationW(
+            volume_path.value,
+            None,
+            0,
+            None,
+            None,
+            None,
+            fs_name,
+            len(fs_name),
+        ):
+            return False
+        return fs_name.value.upper() in {"NTFS", "REFS"}
+    except Exception:
+        return False
+
+
+def _normalize_output_security(path: Path) -> bool:
+    """
+    一時フォルダから同一ボリュームへ移動したファイルの ACL を出力先基準へ戻す。
+
+    管理者権限で起動された場合、一時ファイルの高い整合性レベルや ACL が
+    shutil.move 後も残るため、通常権限のアプリから扱えなくなることがある。
+    """
+    if not _is_local_acl_volume(path):
+        return True
+
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    icacls = str(Path(system_root) / "System32" / "icacls.exe")
+    commands = (
+        [icacls, str(path), "/reset", "/q"],
+        [icacls, str(path), "/setintegritylevel", "M", "/q"],
+    )
+
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=30)
+        except Exception as e:
+            log_error(f"出力ファイルのアクセス権調整に失敗: {path.name} ({e})")
+            return False
+
+        if result.returncode != 0:
+            detail_bytes = result.stderr or result.stdout
+            detail = decode_bytes(detail_bytes).strip() if detail_bytes else ""
+            log_error(f"出力ファイルのアクセス権調整に失敗: {path.name}")
+            if detail:
+                log_error(f"  icacls: {detail[:300]}")
+            return False
+
+    return True
+
+
+def _discard_output(path: Path) -> None:
+    """アクセス権調整に失敗した出力ファイルを可能な範囲で取り除く。"""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as e:
+        log_error(f"不完全な出力ファイルを削除できません: {path.name} ({e})")
+
+
+# ============================================================
 # ゴミ箱送り（Windows）
 # ============================================================
 def send_to_recycle_bin(path: Path) -> bool:
@@ -1258,6 +1336,9 @@ def process_file(
             if output_path != archive_path.with_suffix(".zip"):
                 log(f"  同名ファイルが存在するため変更: {output_path.name}")
             shutil.copy2(str(archive_path), str(output_path))
+            if not _normalize_output_security(output_path):
+                _discard_output(output_path)
+                return "error"
             if config.get("preserve_timestamp", True):
                 apply_timestamp(output_path, original_mtime)
             log(f"  ゴミ箱へ送信: {archive_path.name}")
@@ -1332,6 +1413,9 @@ def process_file(
             # こうしないとゴミ箱送り中に _unique_path が a(1).zip を返してしまう。
             intermediate = archive_path.parent / (archive_path.stem + "._tmp" + out_suffix)
             shutil.move(str(tmp_out), str(intermediate))
+            if not _normalize_output_security(intermediate):
+                _discard_output(intermediate)
+                return "error"
             log(f"  ゴミ箱へ送信: {archive_path.name}")
             if not send_to_recycle_bin(archive_path):
                 style = config.get("duplicate_name_style", "counter")
@@ -1343,17 +1427,15 @@ def process_file(
                 output_path = intended_path
         else:
             # 入力と出力が異なるパスの場合（例: a.rar → a.zip）
-            # 元ファイルを先に削除してから出力先を確定する。
-            log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path):
-                log(f"  ※ 変換は完了しています。元ファイルは手動で削除してください。")
-
             if (config.get("skip_if_same_size", True)
                     and intended_path.exists()
                     and files_are_identical(intended_path, tmp_out)):
                 tmp_out.unlink()
                 log(f"  同名・同内容のファイルが既に存在します: {intended_path.name}")
                 log(f"  ※ 前回変換済みの可能性があります。元ファイルの削除に失敗していないか確認してください。")
+                log(f"  ゴミ箱へ送信: {archive_path.name}")
+                if not send_to_recycle_bin(archive_path):
+                    log(f"  ※ 元ファイルは手動で削除してください。")
                 log_ok(f"スキップ（重複）: {intended_path.name}")
                 return "skipped"
 
@@ -1363,6 +1445,13 @@ def process_file(
                 log(f"  同名ファイルが存在するため変更: {output_path.name}")
 
             shutil.move(str(tmp_out), str(output_path))
+            if not _normalize_output_security(output_path):
+                _discard_output(output_path)
+                return "error"
+
+            log(f"  ゴミ箱へ送信: {archive_path.name}")
+            if not send_to_recycle_bin(archive_path):
+                log(f"  ※ 変換は完了しています。元ファイルは手動で削除してください。")
 
         # ── タイムスタンプ ───────────────────────────────────
         if config.get("preserve_timestamp", True):
