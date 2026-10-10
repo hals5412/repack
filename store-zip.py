@@ -819,6 +819,9 @@ def _to_7zip_path(path: Path) -> str:
     return s
 
 
+_DUMMY_PASSWORD = "store-zip-no-password"
+
+
 def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
     """
     7-Zip でアーカイブを展開する。
@@ -832,6 +835,9 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
         f"-o{_to_7zip_path(dest_dir)}",
         "-y",    # すべての確認プロンプトに Yes
         "-aoa",  # 既存ファイルを上書き
+        # 暗号化アーカイブでパスワード入力待ちにならないよう、ダミーを渡して即失敗させる
+        # （暗号化されていなければ無視される）
+        f"-p{_DUMMY_PASSWORD}",
     ]
     # -mcp=932 は ZIP 系のみ（EFSビットなし旧日本語ZIPのファイル名文字化け対策）
     if archive.suffix.lower() in _ZIP_LIKE_EXTENSIONS:
@@ -840,7 +846,7 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
     log(f"  展開中: {archive.name}")
 
     try:
-        result = subprocess.run(cmd, capture_output=True)
+        result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         log_error(f"7-Zip 実行ファイルが見つかりません: {sevenzip}")
         return False
@@ -852,6 +858,9 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
     stderr_str = decode_bytes(result.stderr) if result.stderr else ""
 
     if result.returncode != 0:
+        if "wrong password" in (stdout_str + stderr_str).lower():
+            log_error("パスワード付きアーカイブは処理できません。")
+            return False
         log_error(f"7-Zip 展開失敗 (終了コード={result.returncode})")
         if stderr_str.strip():
             log_error(f"  stderr: {stderr_str.strip()[:600]}")
@@ -1200,7 +1209,7 @@ def make_store_rar(
     ]
     log(f"  無圧縮RAR生成中 (リカバリーレコード {recovery_record}%)...")
     try:
-        result = subprocess.run(cmd, capture_output=True)
+        result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         log_error(f"WinRAR (rar.exe) が見つかりません: {rar_exe}")
         return False
@@ -1317,7 +1326,7 @@ def _normalize_output_security(path: Path) -> bool:
 
     for command in commands:
         try:
-            result = subprocess.run(command, capture_output=True, timeout=30)
+            result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
         except Exception as e:
             log_error(f"出力ファイルのアクセス権調整に失敗: {path.name} ({e})")
             return False
