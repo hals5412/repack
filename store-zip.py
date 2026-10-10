@@ -26,6 +26,7 @@ import json
 import threading
 import ctypes
 import hashlib
+import uuid
 import unicodedata
 import difflib
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -228,10 +229,47 @@ def _find_matching_series_key(existing_keys: list[str], candidate: str) -> str |
     return None
 
 
-def _build_processing_groups(args: list[str], grouping_mode: str = "off") -> list[list[str]]:
+def output_path_for(archive_path: Path, out_suffix: str) -> Path:
+    """変換結果の出力予定パス（同名ファイルがある場合の回避前）を返す。"""
+    return archive_path.with_suffix(out_suffix)
+
+
+def _merge_groups_by_output(groups: list[list[str]], out_suffix: str) -> list[list[str]]:
+    """
+    出力予定パスが同じになる入力（a.rar と a.7z など）を同じグループにまとめる。
+    別々のワーカーで並列に処理すると、同じ出力名を取り合うため。
+    """
+    merged: list[list[str]] = []
+    index_by_key: dict[str, int] = {}
+    for group in groups:
+        keys = {os.path.normcase(str(output_path_for(Path(arg), out_suffix))) for arg in group}
+        targets = sorted({index_by_key[k] for k in keys if k in index_by_key})
+        if not targets:
+            idx = len(merged)
+            merged.append(list(group))
+        else:
+            idx = targets[0]
+            for other in targets[1:]:
+                merged[idx].extend(merged[other])
+                merged[other] = []
+                for k, v in index_by_key.items():
+                    if v == other:
+                        index_by_key[k] = idx
+            merged[idx].extend(group)
+        for k in keys:
+            index_by_key[k] = idx
+    return [group for group in merged if group]
+
+
+def _build_processing_groups(
+    args: list[str],
+    grouping_mode: str = "off",
+    out_suffix: str = ".zip",
+) -> list[list[str]]:
     """
     同シリーズと思われるファイル群ごとにグループ化する。
     グループ内は巻順で処理し、グループ同士は並列実行してよい。
+    出力予定パスが同じになる入力は、シリーズ設定に関係なく同じグループにする。
     """
     grouped: dict[str, list[tuple[tuple[int, int, str], str]]] = {}
     ordered_keys: list[str] = []
@@ -255,7 +293,7 @@ def _build_processing_groups(args: list[str], grouping_mode: str = "off") -> lis
         items = grouped[key]
         items.sort(key=lambda item: item[0])
         groups.append([arg for _, arg in items])
-    return groups
+    return _merge_groups_by_output(groups, out_suffix)
 
 
 def log(msg: str) -> None:
@@ -1128,8 +1166,10 @@ def make_store_rar(
         log_error(f"RAR 作成失敗: {e}")
         return False
 
-    if result.returncode not in (0, 1):  # WinRAR は警告時に 1 を返す場合がある
-        stderr_str = decode_bytes(result.stderr) if result.stderr else ""
+    # 終了コード 1 は「致命的でないエラー」で、一部のファイルを格納できていないことがある。
+    # 元ファイルを手放す判断に使うため、0 以外はすべて失敗として扱う。
+    if result.returncode != 0:
+        stderr_str = decode_bytes(result.stderr or result.stdout) if (result.stderr or result.stdout) else ""
         log_error(f"RAR 作成失敗 (終了コード={result.returncode})")
         if stderr_str.strip():
             log_error(f"  stderr: {stderr_str.strip()[:300]}")
@@ -1385,6 +1425,166 @@ def files_are_identical(path1: Path, path2: Path) -> bool:
 
 
 # ============================================================
+# 出力の検証
+# ============================================================
+def verify_store_zip(output_zip: Path, source_dir: Path) -> bool:
+    """出力ZIPのエントリ一覧・サイズ・CRC が source_dir の内容と一致するか確認する。"""
+    expected: dict[str, int] = {}
+    for dirpath, _, filenames in os.walk(source_dir):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            expected[fpath.relative_to(source_dir).as_posix()] = fpath.stat().st_size
+
+    try:
+        with zipfile.ZipFile(output_zip) as zf:
+            actual = {info.filename: info.file_size for info in zf.infolist() if not info.is_dir()}
+            if actual != expected:
+                missing  = sorted(expected.keys() - actual.keys())
+                mismatch = sorted(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])
+                log_error(f"出力ZIPの検証に失敗: 格納漏れ {len(missing)} 件 / サイズ不一致 {len(mismatch)} 件")
+                for name in (missing + mismatch)[:5]:
+                    log_error(f"  {name}")
+                return False
+            bad = zf.testzip()
+            if bad is not None:
+                log_error(f"出力ZIPの検証に失敗: CRC 不一致 {bad}")
+                return False
+    except Exception as e:
+        log_error(f"出力ZIPの検証に失敗: {e}")
+        return False
+
+    log(f"  出力検証: OK ({len(expected)} ファイル)")
+    return True
+
+
+def verify_store_rar(rar_exe: str, output_rar: Path) -> bool:
+    """rar t で出力RARを検査する。"""
+    try:
+        result = subprocess.run(
+            [rar_exe, "t", "-idq", str(output_rar)],
+            capture_output=True, stdin=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        log_error(f"出力RARの検証に失敗: {e}")
+        return False
+    if result.returncode != 0:
+        detail_bytes = result.stderr or result.stdout
+        detail = decode_bytes(detail_bytes).strip() if detail_bytes else ""
+        log_error(f"出力RARの検証に失敗 (終了コード={result.returncode})")
+        if detail:
+            log_error(f"  {detail[:300]}")
+        return False
+    log("  出力検証: OK")
+    return True
+
+
+# ============================================================
+# 出力の配置
+# ============================================================
+def _stage_output(src: Path, dest_dir: Path, move: bool = True) -> Path | None:
+    """
+    出力を出力先フォルダの作業用ファイル名へ置き、サイズが一致することを確かめて返す。
+    NAS への転送が途中で失敗しても、最終ファイル名の不完全なファイルは残らない。
+    """
+    expected = src.stat().st_size
+    staging = dest_dir / f".store-zip-{uuid.uuid4().hex[:12]}{src.suffix}.partial"
+    try:
+        if move:
+            shutil.move(str(src), str(staging))
+        else:
+            shutil.copy2(str(src), str(staging))
+        actual = staging.stat().st_size
+        if actual != expected:
+            raise OSError(f"サイズ不一致 ({actual:,} / {expected:,} bytes)")
+    except Exception as e:
+        log_error(f"出力先への書き込みに失敗: {e}")
+        _discard_output(staging)
+        return None
+    return staging
+
+
+def _place_output(staging: Path, intended: Path, style: str) -> Path:
+    """
+    作業用ファイルを最終名へリネームし、確定したパスを返す。
+    Windows の os.rename は移動先が存在すると失敗するため、既存ファイルや
+    並列処理中の別スレッドの出力を上書きすることはない。衝突したら次の候補名へ進む。
+    """
+    for _ in range(1000):
+        target = _unique_path(intended, style)
+        try:
+            os.rename(staging, target)
+            return target
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"出力名を確保できません: {intended.name}")
+
+
+def _skip_duplicate_output(intended_path: Path, candidate: Path, archive_path: Path, config: dict) -> bool:
+    """出力予定名に同内容のファイルが既にあれば、元ファイルを手放して True を返す。"""
+    if not (config.get("skip_if_same_size", True)
+            and intended_path.exists()
+            and files_are_identical(intended_path, candidate)):
+        return False
+    log(f"  同名・同内容のファイルが既に存在します: {intended_path.name}")
+    log(f"  ※ 前回変換済みの可能性があります。元ファイルの削除に失敗していないか確認してください。")
+    log(f"  ゴミ箱へ送信: {archive_path.name}")
+    if not send_to_recycle_bin(archive_path, config):
+        log(f"  ※ 元ファイルは手動で削除してください。")
+    log_ok(f"スキップ（重複）: {intended_path.name}")
+    return True
+
+
+def _finalize_output(
+    staging: Path,
+    archive_path: Path,
+    intended_path: Path,
+    original_mtime: float,
+    config: dict,
+) -> str:
+    """作業用ファイルを仕上げて最終名にし、元ファイルを手放す。"""
+    if not _normalize_output_security(staging):
+        _discard_output(staging)
+        return "error"
+
+    # リネームでは更新日時が変わらないため、最終名にする前に設定しておく
+    if config.get("preserve_timestamp", True):
+        apply_timestamp(staging, original_mtime)
+    else:
+        log("  タイムスタンプ: 処理日時のまま")
+
+    style = config.get("duplicate_name_style", "counter")
+    same_path = intended_path == archive_path
+    trashed = False
+    if same_path:
+        # 入力と出力が同一パス（例: a.zip → a.zip）の場合は、元ファイルを先に手放してから
+        # 最終名にする。手放せなければ元ファイルを残したまま別名で保存する。
+        log(f"  ゴミ箱へ送信: {archive_path.name}")
+        trashed = send_to_recycle_bin(archive_path, config)
+        if not trashed:
+            log(f"  ※ 元ファイルを保持したまま、変換結果を別名保存します。")
+
+    try:
+        output_path = _place_output(staging, intended_path, style)
+    except OSError as e:
+        log_error(f"出力ファイルを最終名にできません: {e}")
+        log_error(f"  変換結果は {staging} に残っています。")
+        if trashed:
+            log_error(f"  元ファイルはゴミ箱（または退避フォルダ）にあります。")
+        return "error"
+
+    if output_path != intended_path:
+        log(f"  同名ファイルが存在するため変更: {output_path.name}")
+
+    if not same_path:
+        log(f"  ゴミ箱へ送信: {archive_path.name}")
+        if not send_to_recycle_bin(archive_path, config):
+            log(f"  ※ 変換は完了しています。元ファイルは手動で削除してください。")
+
+    log_ok(f"完了: {output_path.name}")
+    return "converted"
+
+
+# ============================================================
 # 1ファイルの処理
 # ============================================================
 def process_file(
@@ -1425,21 +1625,13 @@ def process_file(
             # 無圧縮ZIPだが拡張子が .zip でない（.cbz 等）→ .zip にコピーしてゴミ箱へ
             log(f"  既に無圧縮ZIPです。拡張子を .zip に修正します。")
             original_mtime = archive_path.stat().st_mtime
-            style = config.get("duplicate_name_style", "counter")
-            output_path = _unique_path(archive_path.with_suffix(".zip"), style)
-            if output_path != archive_path.with_suffix(".zip"):
-                log(f"  同名ファイルが存在するため変更: {output_path.name}")
-            shutil.copy2(str(archive_path), str(output_path))
-            if not _normalize_output_security(output_path):
-                _discard_output(output_path)
+            intended_path = output_path_for(archive_path, ".zip")
+            if _skip_duplicate_output(intended_path, archive_path, archive_path, config):
+                return "skipped"
+            staging = _stage_output(archive_path, archive_path.parent, move=False)
+            if staging is None:
                 return "error"
-            if config.get("preserve_timestamp", True):
-                apply_timestamp(output_path, original_mtime)
-            log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path, config):
-                log(f"  ※ 元ファイルは手動で削除してください。")
-            log_ok(f"完了: {output_path.name}")
-            return "converted"
+            return _finalize_output(staging, archive_path, intended_path, original_mtime, config)
 
     # 元ファイルのタイムスタンプ・サイズを保存
     stat = archive_path.stat()
@@ -1498,63 +1690,26 @@ def process_file(
             make_store_zip(actual_root, tmp_out, original_size)
             out_suffix = ".zip"
 
-        intended_path = archive_path.with_suffix(out_suffix)
-
-        if intended_path == archive_path:
-            # 入力と出力が同一パス（例: a.zip → a.zip）の場合
-            # 一時ファイルをアーカイブと同じフォルダの中間パスに移動してから
-            # 元ファイルを削除し、中間ファイルを最終名にリネームする。
-            # こうしないとゴミ箱送り中に _unique_path が a(1).zip を返してしまう。
-            intermediate = archive_path.parent / (archive_path.stem + "._tmp" + out_suffix)
-            shutil.move(str(tmp_out), str(intermediate))
-            if not _normalize_output_security(intermediate):
-                _discard_output(intermediate)
-                return "error"
-            log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path, config):
-                style = config.get("duplicate_name_style", "counter")
-                output_path = _unique_path(intended_path, style)
-                log(f"  ※ 元ファイルを保持したまま、変換結果を別名保存します: {output_path.name}")
-                shutil.move(str(intermediate), str(output_path))
-            else:
-                shutil.move(str(intermediate), str(intended_path))
-                output_path = intended_path
+        # ── 出力検証（元ファイルを手放す前に必ず確認する）──────
+        if output_format == "rar":
+            ok = verify_store_rar(rar_exe, tmp_out)
         else:
-            # 入力と出力が異なるパスの場合（例: a.rar → a.zip）
-            if (config.get("skip_if_same_size", True)
-                    and intended_path.exists()
-                    and files_are_identical(intended_path, tmp_out)):
-                tmp_out.unlink()
-                log(f"  同名・同内容のファイルが既に存在します: {intended_path.name}")
-                log(f"  ※ 前回変換済みの可能性があります。元ファイルの削除に失敗していないか確認してください。")
-                log(f"  ゴミ箱へ送信: {archive_path.name}")
-                if not send_to_recycle_bin(archive_path, config):
-                    log(f"  ※ 元ファイルは手動で削除してください。")
-                log_ok(f"スキップ（重複）: {intended_path.name}")
-                return "skipped"
+            ok = verify_store_zip(tmp_out, actual_root)
+        if not ok:
+            log("  元ファイルは変更しません。")
+            return "error"
 
-            style = config.get("duplicate_name_style", "counter")
-            output_path = _unique_path(intended_path, style)
-            if output_path != intended_path:
-                log(f"  同名ファイルが存在するため変更: {output_path.name}")
+        intended_path = output_path_for(archive_path, out_suffix)
+        if (intended_path != archive_path
+                and _skip_duplicate_output(intended_path, tmp_out, archive_path, config)):
+            return "skipped"
 
-            shutil.move(str(tmp_out), str(output_path))
-            if not _normalize_output_security(output_path):
-                _discard_output(output_path)
-                return "error"
+        # 一時フォルダが消える前に出力先フォルダの作業用ファイルへ移す
+        staging = _stage_output(tmp_out, archive_path.parent)
+        if staging is None:
+            return "error"
 
-            log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path, config):
-                log(f"  ※ 変換は完了しています。元ファイルは手動で削除してください。")
-
-        # ── タイムスタンプ ───────────────────────────────────
-        if config.get("preserve_timestamp", True):
-            apply_timestamp(output_path, original_mtime)
-        else:
-            log("  タイムスタンプ: 処理日時のまま")
-
-    log_ok(f"完了: {output_path.name}")
-    return "converted"
+    return _finalize_output(staging, archive_path, intended_path, original_mtime, config)
 
 
 # ============================================================
@@ -1797,7 +1952,8 @@ def main() -> None:
     # 同シリーズと思われる連番ファイルは、巻順を保つため同一ワーカーで順番に処理する。
     errors: list[str] = []
     grouping_mode = config.get("series_grouping_mode", "off")
-    groups = _build_processing_groups(args, grouping_mode)
+    out_suffix = ".rar" if config.get("output_format", "zip") == "rar" else ".zip"
+    groups = _build_processing_groups(args, grouping_mode, out_suffix)
     max_workers = config.get("parallel_workers", DEFAULT_CONFIG["parallel_workers"])
     n_workers = min(max_workers, len(groups))
 
@@ -1832,7 +1988,7 @@ def main() -> None:
             log(f"並列処理開始: {len(args)} ファイル / {n_workers} ワーカー (設定上限: {max_workers})")
             if serialized_groups:
                 serialized_count = sum(len(group) for group in serialized_groups)
-                log(f"同シリーズ順番処理: {serialized_count} ファイル / {len(serialized_groups)} グループ")
+                log(f"順番処理（同シリーズ・同じ出力名）: {serialized_count} ファイル / {len(serialized_groups)} グループ")
                 if grouping_mode == "fuzzy":
                     log("  類似シリーズ名のまとめ: 有効")
                 elif grouping_mode == "strict":
