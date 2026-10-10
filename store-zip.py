@@ -1396,14 +1396,29 @@ def _is_local_acl_volume(path: Path) -> bool:
         return False
 
 
+_elevated_cache: bool | None = None
+
+
+def _is_elevated() -> bool:
+    """管理者権限（昇格済み）で動いているかを返す。結果は初回だけ問い合わせる。"""
+    global _elevated_cache
+    if _elevated_cache is None:
+        try:
+            _elevated_cache = sys.platform == "win32" and bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            _elevated_cache = True  # 判定できなければ従来どおり調整する
+    return _elevated_cache
+
+
 def _normalize_output_security(path: Path) -> bool:
     """
     一時フォルダから同一ボリュームへ移動したファイルの ACL を出力先基準へ戻す。
 
     管理者権限で起動された場合、一時ファイルの高い整合性レベルや ACL が
     shutil.move 後も残るため、通常権限のアプリから扱えなくなることがある。
+    通常権限で起動した場合は問題が起きないため、icacls は実行しない。
     """
-    if not _is_local_acl_volume(path):
+    if not _is_elevated() or not _is_local_acl_volume(path):
         return True
 
     system_root = os.environ.get("SystemRoot", r"C:\Windows")
