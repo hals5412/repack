@@ -352,12 +352,17 @@ DEFAULT_CONFIG: dict = {
     # "strict" : 明確に同じシリーズ名のものだけ順番処理
     # "fuzzy"  : 数字以外の名前がよく似たものも順番処理
     "series_grouping_mode": "off",
+    # ごみ箱非対応の場所（NAS・USB メモリ等）にある元ファイルの扱い
+    # "folder" : 同じ共有内の .store-zip-trash フォルダへ退避（デフォルト）
+    # "delete" : 削除する（NAS 側のごみ箱が有効な場合だけ選ぶ）
+    "network_trash_mode": "folder",
 }
 
 _VALID_UNKNOWN_FILE_ACTIONS = {"ask", "keep", "junk"}
 _VALID_DUPLICATE_NAME_STYLES = {"counter", "date"}
 _VALID_OUTPUT_FORMATS = {"zip", "rar"}
 _VALID_SERIES_GROUPING_MODES = {"off", "strict", "fuzzy"}
+_VALID_NETWORK_TRASH_MODES = {"folder", "delete"}
 
 
 # ============================================================
@@ -381,6 +386,7 @@ def load_config(exe_dir: Path) -> dict:
         "skip_if_same_size":     DEFAULT_CONFIG["skip_if_same_size"],
         "force_reprocess_store_zip": DEFAULT_CONFIG["force_reprocess_store_zip"],
         "series_grouping_mode":  DEFAULT_CONFIG["series_grouping_mode"],
+        "network_trash_mode":    DEFAULT_CONFIG["network_trash_mode"],
     }
 
     # ── config.toml ────────────────────────────────────────
@@ -396,7 +402,7 @@ def load_config(exe_dir: Path) -> dict:
                       "preserve_timestamp", "remove_empty_dirs", "parallel_workers", "file_list_limit",
                       "output_format", "rar_recovery_record", "rar_exe_path",
                       "skip_if_same_size", "force_reprocess_store_zip",
-                      "series_grouping_mode"):
+                      "series_grouping_mode", "network_trash_mode"):
                 if k in cfg:
                     config[k] = cfg[k]
             if "series_grouping_mode" not in cfg and "fuzzy_group_similar_series" in cfg:
@@ -451,6 +457,10 @@ def _normalize_config(config: dict) -> dict:
     if normalized.get("series_grouping_mode") not in _VALID_SERIES_GROUPING_MODES:
         log("警告: series_grouping_mode が不正です。'off' に戻します。")
         normalized["series_grouping_mode"] = DEFAULT_CONFIG["series_grouping_mode"]
+
+    if normalized.get("network_trash_mode") not in _VALID_NETWORK_TRASH_MODES:
+        log("警告: network_trash_mode が不正です。'folder' に戻します。")
+        normalized["network_trash_mode"] = DEFAULT_CONFIG["network_trash_mode"]
 
     for key in ("preserve_timestamp", "remove_empty_dirs", "write_log",
                 "skip_if_same_size", "force_reprocess_store_zip"):
@@ -1146,6 +1156,34 @@ def apply_timestamp(target: Path, mtime: float) -> None:
 # ============================================================
 # 出力ファイルのアクセス権正規化（Windows）
 # ============================================================
+_DRIVE_FIXED  = 3
+_DRIVE_REMOTE = 4
+
+
+def _volume_root(path: Path) -> str | None:
+    """パスが属するボリュームのルート（C:\\ や \\\\server\\share\\）を返す。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        volume_path = ctypes.create_unicode_buffer(32768)
+        if not ctypes.windll.kernel32.GetVolumePathNameW(str(path), volume_path, len(volume_path)):
+            return None
+        return volume_path.value
+    except Exception:
+        return None
+
+
+def _drive_type(path: Path) -> int | None:
+    """GetDriveTypeW の結果を返す。判定できなければ None。"""
+    root = _volume_root(path)
+    if root is None:
+        return None
+    try:
+        return ctypes.windll.kernel32.GetDriveTypeW(root)
+    except Exception:
+        return None
+
+
 def _is_local_acl_volume(path: Path) -> bool:
     """ローカルの NTFS / ReFS 上にあるパスかを返す。"""
     if sys.platform != "win32":
@@ -1153,17 +1191,17 @@ def _is_local_acl_volume(path: Path) -> bool:
 
     try:
         kernel32 = ctypes.windll.kernel32
-        volume_path = ctypes.create_unicode_buffer(32768)
-        if not kernel32.GetVolumePathNameW(str(path), volume_path, len(volume_path)):
+        volume_root = _volume_root(path)
+        if volume_root is None:
             return False
 
         # NAS やマップ済みネットワークドライブは、コピー先側の ACL に任せる。
-        if kernel32.GetDriveTypeW(volume_path.value) == 4:  # DRIVE_REMOTE
+        if _drive_type(path) == _DRIVE_REMOTE:
             return False
 
         fs_name = ctypes.create_unicode_buffer(32)
         if not kernel32.GetVolumeInformationW(
-            volume_path.value,
+            volume_root,
             None,
             0,
             None,
@@ -1224,45 +1262,101 @@ def _discard_output(path: Path) -> None:
 # ============================================================
 # ゴミ箱送り（Windows）
 # ============================================================
-def send_to_recycle_bin(path: Path) -> bool:
+_TRASH_DIR_NAME = ".store-zip-trash"
+
+
+def _has_windows_recycle_bin(path: Path) -> bool:
+    """
+    Windows のごみ箱が使えるパスかを返す。
+    ネットワーク共有・USB メモリ等はごみ箱非対応で、シェルの削除 API は
+    そのまま完全削除してしまうため、ローカル固定ディスクだけを対象にする。
+    """
+    if sys.platform != "win32":
+        return True
+    s = str(path).upper()
+    if s.startswith("\\\\?\\UNC\\"):
+        return False
+    if s.startswith("\\\\") and not s.startswith("\\\\?\\"):
+        return False
+    return _drive_type(path) == _DRIVE_FIXED
+
+
+def _move_to_trash_folder(path: Path) -> Path:
+    """
+    ごみ箱非対応のボリューム上で、同じボリューム内の退避フォルダへ移動する。
+    共有ルートの退避フォルダを優先し、作れなければ同じフォルダ内に作る。
+    同一ボリューム内のリネームなので一瞬で終わり、上書きもしない。
+    """
+    candidates: list[Path] = []
+    root = _volume_root(path)
+    if root:
+        candidates.append(Path(root) / _TRASH_DIR_NAME)
+    candidates.append(path.parent / _TRASH_DIR_NAME)
+
+    last_error: OSError | None = None
+    for trash_dir in candidates:
+        try:
+            trash_dir.mkdir(exist_ok=True)
+            for _ in range(100):
+                target = _unique_path(trash_dir / path.name)
+                try:
+                    os.rename(path, target)
+                    return target
+                except FileExistsError:
+                    continue  # 別スレッドと同名が衝突したら次の候補名へ
+        except OSError as e:
+            last_error = e
+    raise last_error or OSError(f"退避フォルダへ移動できません: {path}")
+
+
+def send_to_recycle_bin(path: Path, config: dict) -> bool:
     # NAS/SMB パスでは SMB オポチュニスティックロックや Synology インデクサー等が
-    # ファイルを掴んでいて WinError 32 になることがある。
-    # send2trash → PowerShell の順に試み、各ステップで最大 2 回リトライする。
-    # 失敗時に直接削除へフォールバックすると「ゴミ箱へ送る」という期待を破るため行わない。
+    # ファイルを掴んでいて WinError 32 になることがある。各方式とも最大 2 回リトライする。
+    # ごみ箱に入れられない場合に完全削除へ切り替わる API（PowerShell の
+    # FileSystem.DeleteFile や send2trash の旧実装）は、ローカル固定ディスク以外では使わない。
+    if not _has_windows_recycle_bin(path):
+        return _remove_without_recycle_bin(path, config)
 
-    def _try_send2trash() -> bool:
-        try:
-            import send2trash
-            send2trash.send2trash(str(path))
-            return True
-        except Exception:
-            return False
+    try:
+        import send2trash
+    except ImportError:
+        log_error("send2trash が見つからないため、元ファイルを残します。")
+        return False
 
-    def _try_powershell() -> bool:
-        safe_path = str(path).replace("'", "''")
-        ps_script = (
-            "Add-Type -AssemblyName Microsoft.VisualBasic; "
-            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("
-            f"'{safe_path}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
-        )
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                capture_output=True, timeout=30,
-            )
-            return result.returncode == 0
-        except Exception:
-            return False
-
+    last_error: Exception | None = None
     for attempt in range(3):
         if attempt > 0:
             time.sleep(2)  # SMB ロック解放を待つ
-        if _try_send2trash():
+        try:
+            send2trash.send2trash(str(path))
             return True
-        if _try_powershell():
-            return True
+        except Exception as e:
+            last_error = e
 
-    log(f"  警告: 元ファイルを削除できませんでした（NAS の SMB ロックが継続中の可能性）。"
+    log(f"  警告: 元ファイルをゴミ箱へ送れませんでした ({last_error})。"
+        f"\n         手動で削除してください: {path.name}")
+    return False
+
+
+def _remove_without_recycle_bin(path: Path, config: dict) -> bool:
+    """ごみ箱非対応のボリューム（NAS・USB 等）上の元ファイルを network_trash_mode に従い処理する。"""
+    mode = config.get("network_trash_mode", "folder")
+    last_error: Exception | None = None
+    for attempt in range(3):
+        if attempt > 0:
+            time.sleep(2)  # SMB ロック解放を待つ
+        try:
+            if mode == "delete":
+                path.unlink()
+                log("  ※ ごみ箱非対応の場所のため削除しました（NAS 側のごみ箱設定に依存）")
+            else:
+                dest = _move_to_trash_folder(path)
+                log(f"  ※ ごみ箱非対応の場所のため退避しました: {dest}")
+            return True
+        except Exception as e:
+            last_error = e
+
+    log(f"  警告: 元ファイルを退避できませんでした ({last_error})。"
         f"\n         手動で削除してください: {path.name}")
     return False
 
@@ -1342,7 +1436,7 @@ def process_file(
             if config.get("preserve_timestamp", True):
                 apply_timestamp(output_path, original_mtime)
             log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path):
+            if not send_to_recycle_bin(archive_path, config):
                 log(f"  ※ 元ファイルは手動で削除してください。")
             log_ok(f"完了: {output_path.name}")
             return "converted"
@@ -1417,7 +1511,7 @@ def process_file(
                 _discard_output(intermediate)
                 return "error"
             log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path):
+            if not send_to_recycle_bin(archive_path, config):
                 style = config.get("duplicate_name_style", "counter")
                 output_path = _unique_path(intended_path, style)
                 log(f"  ※ 元ファイルを保持したまま、変換結果を別名保存します: {output_path.name}")
@@ -1434,7 +1528,7 @@ def process_file(
                 log(f"  同名・同内容のファイルが既に存在します: {intended_path.name}")
                 log(f"  ※ 前回変換済みの可能性があります。元ファイルの削除に失敗していないか確認してください。")
                 log(f"  ゴミ箱へ送信: {archive_path.name}")
-                if not send_to_recycle_bin(archive_path):
+                if not send_to_recycle_bin(archive_path, config):
                     log(f"  ※ 元ファイルは手動で削除してください。")
                 log_ok(f"スキップ（重複）: {intended_path.name}")
                 return "skipped"
@@ -1450,7 +1544,7 @@ def process_file(
                 return "error"
 
             log(f"  ゴミ箱へ送信: {archive_path.name}")
-            if not send_to_recycle_bin(archive_path):
+            if not send_to_recycle_bin(archive_path, config):
                 log(f"  ※ 変換は完了しています。元ファイルは手動で削除してください。")
 
         # ── タイムスタンプ ───────────────────────────────────
@@ -1505,6 +1599,7 @@ _SETTINGS_DEFS = [
     ("重複サイズスキップ",                 "skip_if_same_size",    "bool", None),
     ("未分類ファイルの処理",               "unknown_file_action",  "enum", ["ask", "keep", "junk"]),
     ("重複ファイルの命名規則",             "duplicate_name_style", "enum", ["counter", "date"]),
+    ("NAS等の元ファイルの扱い",            "network_trash_mode",   "enum", ["folder", "delete"]),
     ("ファイル一覧の表示上限 (0=無制限)",  "file_list_limit",      "int",  None),
     ("RARリカバリーレコード (%)",          "rar_recovery_record",  "int",  None),
     ("rar.exe のパス (空=自動検索)",       "rar_exe_path",         "str",  None),
@@ -1515,6 +1610,11 @@ def _fmt_val(key: str, value) -> str:
     """メニュー表示用の値文字列を返す。"""
     if key == "rar_exe_path":
         return value if value else "(自動検索)"
+    if key == "network_trash_mode":
+        return {
+            "folder": "退避フォルダへ移動",
+            "delete": "削除(NAS側ごみ箱頼み)",
+        }.get(str(value), str(value))
     if key == "series_grouping_mode":
         return {
             "off": "無効",

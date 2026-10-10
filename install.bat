@@ -18,7 +18,7 @@ echo [1/4] Python OK
 
 :: [2/4] Install / update packages
 echo [2/4] Installing packages...
-python -m pip install --upgrade pyinstaller send2trash tomli --quiet
+python -m pip install --upgrade pyinstaller send2trash pywin32 tomli --quiet
 if errorlevel 1 (
     echo [ERROR] Package installation failed.
     pause
@@ -28,7 +28,7 @@ echo [2/4] Packages OK
 
 :: [3/4] Build exe
 echo [3/4] Building exe...
-python -m PyInstaller --onefile --console --name store-zip --hidden-import=tomli --hidden-import=send2trash --noconfirm store-zip.py
+python -m PyInstaller --onefile --console --name store-zip --hidden-import=tomli --hidden-import=send2trash --hidden-import=send2trash.win.modern --noconfirm store-zip.py
 if errorlevel 1 (
     echo [ERROR] Build failed.
     pause
