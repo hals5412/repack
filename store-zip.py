@@ -831,6 +831,44 @@ def _to_7zip_path(path: Path) -> str:
 _DUMMY_PASSWORD = "store-zip-no-password"
 
 
+def _find_name_collisions(names: list[str]) -> list[str]:
+    """Windows 上で同じパスになる（大文字小文字だけ違う・完全一致）名前のうち、2つ目以降を返す。"""
+    seen: set[str] = set()
+    collisions: list[str] = []
+    for name in names:
+        key = os.path.normcase(os.path.normpath(name))
+        if key in seen:
+            collisions.append(name)
+        else:
+            seen.add(key)
+    return collisions
+
+
+def _log_name_collisions(renamed: list[str]) -> None:
+    """同名の衝突で別名保存したファイルをログに出す。"""
+    if not renamed:
+        return
+    log(f"  警告: アーカイブ内に同名（大文字小文字だけ違う名前を含む）のファイルが {len(renamed)} 件あり、"
+        f"上書きせず name_1 形式の別名で保存しました")
+    for name in renamed[:5]:
+        log(f"    {name}")
+    if len(renamed) > 5:
+        log(f"    ... 他 {len(renamed) - 5} 件")
+
+
+def _unique_extract_target(target: Path, used: set[str]) -> Path:
+    """
+    展開先で既に使った名前（大文字小文字を区別しない）と衝突しない名前を返す。
+    7-Zip の -aou と同じく name_1.ext, name_2.ext ... とする。
+    """
+    candidate = target
+    n = 1
+    while os.path.normcase(str(candidate)) in used or candidate.exists():
+        candidate = target.with_name(f"{target.stem}_{n}{target.suffix}")
+        n += 1
+    return candidate
+
+
 def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
     """
     7-Zip でアーカイブを展開する。
@@ -843,7 +881,10 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
         sevenzip, "x", _to_7zip_path(archive),
         f"-o{_to_7zip_path(dest_dir)}",
         "-y",    # すべての確認プロンプトに Yes
-        "-aoa",  # 既存ファイルを上書き
+        # 同名（大文字小文字だけ違う名前を含む）は上書きせず name_1.ext に自動リネーム
+        "-aou",
+        "-bb1",  # 展開したファイル名を一覧表示（衝突の検出に使う）
+        "-sccUTF-8",
         # 暗号化アーカイブでパスワード入力待ちにならないよう、ダミーを渡して即失敗させる
         # （暗号化されていなければ無視される）
         f"-p{_DUMMY_PASSWORD}",
@@ -866,6 +907,14 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
     stdout_str = decode_bytes(result.stdout) if result.stdout else ""
     stderr_str = decode_bytes(result.stderr) if result.stderr else ""
 
+    if result.returncode == 0:
+        extracted = [line[2:] for line in stdout_str.splitlines() if line.startswith("- ")]
+        renamed = [
+            name for name in _find_name_collisions(extracted)
+            if not (dest_dir / name).is_dir()  # 同名フォルダは中身が統合されるだけなので対象外
+        ]
+        _log_name_collisions(renamed)
+
     if result.returncode != 0:
         if "wrong password" in (stdout_str + stderr_str).lower():
             log_error("パスワード付きアーカイブは処理できません。")
@@ -883,52 +932,78 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
 # ============================================================
 # ZIP 系形式を Python の zipfile で直接展開
 # ============================================================
+def _extract_zip_entries(zf: zipfile.ZipFile, dest_dir: Path) -> list[str]:
+    """ZipFile の全エントリを dest_dir へ書き出し、同名衝突で別名にした元の名前を返す。"""
+    dest_root = dest_dir.resolve()
+    used: set[str] = set()
+    renamed: list[str] = []
+    for info in zf.infolist():
+        fname = info.filename
+
+        # EFS フラグ (bit 11) がない場合、ファイル名は CP437 バイト列として
+        # 格納されている。日本語 ZIP は CP932 が多いので再デコードを試みる。
+        if not (info.flag_bits & 0x800):
+            try:
+                fname = fname.encode("cp437").decode("cp932")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                pass  # デコード失敗時はそのまま使用
+
+        # パストラバーサル対策
+        try:
+            (dest_dir / fname).resolve().relative_to(dest_root)
+        except ValueError:
+            log(f"  スキップ（不正パス）: {fname}")
+            continue
+        # resolve() は既存ファイルの大文字小文字に揃えてしまうため、書き出しには元の名前を使う
+        target = Path(os.path.normpath(dest_dir / fname))
+
+        if info.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+
+        # 同名・大文字小文字だけ違う名前・CP932 再デコードで同じになった名前は上書きしない
+        unique = _unique_extract_target(target, used)
+        if unique != target:
+            renamed.append(fname)
+            target = unique
+        used.add(os.path.normcase(str(target)))
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        # 中のファイルの更新日時を戻す（再パック時に ZIP エントリの日時として使われる）
+        try:
+            mtime = time.mktime(info.date_time + (0, 0, -1))
+            os.utime(target, (mtime, mtime))
+        except (OverflowError, ValueError, OSError):
+            pass  # 不正な日時は展開時刻のまま
+    return renamed
+
+
 def extract_zip_python(archive: Path, dest_dir: Path) -> bool:
     """
     Python の zipfile モジュールで ZIP 系形式を展開する。
 
     7-Zip を使わないため、UNC パスや角括弧を含むパスでも正常に動作する。
     EFS フラグなしの旧日本語 ZIP は CP932 でファイル名を再デコードする。
+
+    ZIP として開けない場合だけ zipfile.BadZipFile を送出する（実体が RAR 等の可能性があり、
+    呼び出し元が 7-Zip で再試行する）。展開途中のデータ破損（CRC 不一致など）は失敗として返す。
     """
     log(f"  展開中: {archive.name}")
     try:
-        dest_root = dest_dir.resolve()
         # ファイルハンドルを外側の with で管理する。
         # zipfile.ZipFile(filename) は __init__ で BadZipFile を投げると
         # __exit__ が呼ばれずハンドルが残るため、open() を外側に置いて確実に閉じる。
         with open(str(archive), "rb") as fp:
-            with zipfile.ZipFile(fp) as zf:
-                for info in zf.infolist():
-                    fname = info.filename
-
-                    # EFS フラグ (bit 11) がない場合、ファイル名は CP437 バイト列として
-                    # 格納されている。日本語 ZIP は CP932 が多いので再デコードを試みる。
-                    if not (info.flag_bits & 0x800):
-                        try:
-                            fname = fname.encode("cp437").decode("cp932")
-                        except (UnicodeEncodeError, UnicodeDecodeError):
-                            pass  # デコード失敗時はそのまま使用
-
-                    # パストラバーサル対策
-                    target = (dest_dir / fname).resolve()
-                    try:
-                        target.relative_to(dest_root)
-                    except ValueError:
-                        log(f"  スキップ（不正パス）: {fname}")
-                        continue
-
-                    if info.is_dir():
-                        target.mkdir(parents=True, exist_ok=True)
-                    else:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(info) as src, open(target, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        # 中のファイルの更新日時を戻す（再パック時に ZIP エントリの日時として使われる）
-                        try:
-                            mtime = time.mktime(info.date_time + (0, 0, -1))
-                            os.utime(target, (mtime, mtime))
-                        except (OverflowError, ValueError, OSError):
-                            pass  # 不正な日時は展開時刻のまま
+            zf = zipfile.ZipFile(fp)  # ここでの BadZipFile は呼び出し元へ
+            with zf:
+                try:
+                    renamed = _extract_zip_entries(zf, dest_dir)
+                except zipfile.BadZipFile as e:
+                    log_error(f"ZIP 展開失敗（データ破損）: {e}")
+                    return False
+        _log_name_collisions(renamed)
         return True
     except zipfile.BadZipFile:
         raise  # 呼び出し元が 7-Zip へのフォールバックを処理する（fp は既に閉じ済み）
@@ -942,7 +1017,6 @@ def extract_zip_python(archive: Path, dest_dir: Path) -> bool:
     except Exception as e:
         log_error(f"ZIP 展開失敗: {e}")
         return False
-
 
 
 def _is_tar_file(path: Path) -> bool:
@@ -1720,7 +1794,9 @@ def process_file(
             try:
                 ok = extract_zip_python(archive_path, extract_dir)
             except zipfile.BadZipFile:
-                log(f"  ZIP 形式ではありません。7-Zip で再試行します...")
+                log(f"  ZIP として開けません。7-Zip で再試行します...")
+                shutil.rmtree(extract_dir, ignore_errors=True)
+                extract_dir.mkdir(exist_ok=True)
                 ok = _extract_via_temp_copy(sevenzip, archive_path, extract_dir)
         else:
             ok = extract_with_7zip(sevenzip, archive_path, extract_dir)
