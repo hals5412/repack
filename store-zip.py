@@ -232,13 +232,52 @@ def _find_matching_series_key(existing_keys: list[str], candidate: str) -> str |
 
 _COMPOUND_TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma")
 
+# 分割 RAR: 新形式 x.part1.rar, x.part2.rar ... / 旧形式 x.rar, x.r00, x.r01 ...
+_RAR_PART_RE = re.compile(r"^(?P<base>.+)\.part(?P<num>\d+)\.rar$", re.IGNORECASE)
+_RAR_OLD_VOLUME_RE = re.compile(r"^\.r\d{2,3}$", re.IGNORECASE)
+
+
+def rar_volume_number(archive_path: Path) -> int | None:
+    """x.partN.rar 形式なら N を返す。分割 RAR でなければ None。"""
+    m = _RAR_PART_RE.match(archive_path.name)
+    return int(m.group("num")) if m else None
+
+
+def archive_volumes(archive_path: Path) -> list[Path]:
+    """
+    変換後に一緒に手放すファイル（分割 RAR の全ボリューム）を返す。
+    分割でなければ archive_path だけを返す。
+    """
+    m = _RAR_PART_RE.match(archive_path.name)
+    if m:
+        base = m.group("base").lower()
+        volumes = []
+        for path in archive_path.parent.iterdir():
+            mm = _RAR_PART_RE.match(path.name)
+            if mm and mm.group("base").lower() == base and path.is_file():
+                volumes.append((int(mm.group("num")), path))
+        return [path for _, path in sorted(volumes)] or [archive_path]
+
+    if archive_path.suffix.lower() in (".rar", ".cbr"):
+        stem = archive_path.stem.lower()
+        old_volumes = sorted(
+            path for path in archive_path.parent.iterdir()
+            if path.stem.lower() == stem and _RAR_OLD_VOLUME_RE.match(path.suffix) and path.is_file()
+        )
+        return [archive_path] + old_volumes
+    return [archive_path]
+
 
 def output_path_for(archive_path: Path, out_suffix: str) -> Path:
     """
     変換結果の出力予定パス（同名ファイルがある場合の回避前）を返す。
     x.tar.gz のような二重拡張子は両方外す（x.tar.zip ではなく x.zip）。
+    分割 RAR の x.part1.rar も x.zip にする。
     """
     name = archive_path.name
+    m = _RAR_PART_RE.match(name)
+    if m:
+        return archive_path.with_name(m.group("base") + out_suffix)
     lower = name.lower()
     for suffix in _COMPOUND_TAR_SUFFIXES:
         if lower.endswith(suffix) and len(name) > len(suffix):
@@ -1713,11 +1752,23 @@ def _skip_duplicate_output(intended_path: Path, candidate: Path, archive_path: P
         return False
     log(f"  同名・同内容のファイルが既に存在します: {intended_path.name}")
     log(f"  ※ 前回変換済みの可能性があります。元ファイルの削除に失敗していないか確認してください。")
-    log(f"  ゴミ箱へ送信: {archive_path.name}")
-    if not send_to_recycle_bin(archive_path, config):
+    if not _release_original(archive_path, config):
         log(f"  ※ 元ファイルは手動で削除してください。")
     log_ok(f"スキップ（重複）: {intended_path.name}")
     return True
+
+
+def _release_original(archive_path: Path, config: dict) -> bool:
+    """元ファイル（分割 RAR なら全ボリューム）をゴミ箱へ送る。すべて成功したら True。"""
+    volumes = archive_volumes(archive_path)
+    if len(volumes) > 1:
+        log(f"  分割アーカイブのボリューム {len(volumes)} 個をまとめてゴミ箱へ送ります")
+    ok = True
+    for volume in volumes:
+        log(f"  ゴミ箱へ送信: {volume.name}")
+        if not send_to_recycle_bin(volume, config):
+            ok = False
+    return ok
 
 
 def _finalize_output(
@@ -1744,8 +1795,7 @@ def _finalize_output(
     if same_path:
         # 入力と出力が同一パス（例: a.zip → a.zip）の場合は、元ファイルを先に手放してから
         # 最終名にする。手放せなければ元ファイルを残したまま別名で保存する。
-        log(f"  ゴミ箱へ送信: {archive_path.name}")
-        trashed = send_to_recycle_bin(archive_path, config)
+        trashed = _release_original(archive_path, config)
         if not trashed:
             log(f"  ※ 元ファイルを保持したまま、変換結果を別名保存します。")
 
@@ -1762,8 +1812,7 @@ def _finalize_output(
         log(f"  同名ファイルが存在するため変更: {output_path.name}")
 
     if not same_path:
-        log(f"  ゴミ箱へ送信: {archive_path.name}")
-        if not send_to_recycle_bin(archive_path, config):
+        if not _release_original(archive_path, config):
             log(f"  ※ 変換は完了しています。元ファイルは手動で削除してください。")
 
     log_ok(f"完了: {output_path.name}")
@@ -1794,6 +1843,12 @@ def process_file(
         log_skip(f"非対応形式: {ext}")
         return "skipped"
 
+    volume_number = rar_volume_number(archive_path)
+    if volume_number is not None and volume_number != 1:
+        # 1番目のボリュームを処理するときに一緒に展開・ゴミ箱送りされる
+        log_skip("分割RARの2番目以降のボリュームです（1番目と一緒に処理されます）")
+        return "skipped"
+
     if not archive_path.exists():
         log_error(f"ファイルが見つかりません: {archive_path}")
         return "error"
@@ -1820,9 +1875,9 @@ def process_file(
             return _finalize_output(staging, archive_path, intended_path, original_mtime, config)
 
     # 元ファイルのタイムスタンプ・サイズを保存
-    stat = archive_path.stat()
-    original_mtime = stat.st_mtime
-    original_size  = stat.st_size
+    st = archive_path.stat()
+    original_mtime = st.st_mtime
+    original_size  = sum(v.stat().st_size for v in archive_volumes(archive_path))
 
     with tempfile.TemporaryDirectory(prefix="store_zip_") as tmp_root:
         tmp_path = Path(tmp_root)
