@@ -392,21 +392,31 @@ def decode_bytes(data: bytes) -> str:
 # ============================================================
 # デフォルト設定
 # ============================================================
+# パターンの既定値は同梱の config.toml と同じにする。
+# config.toml がない場合とある場合で、同じファイルの扱いが変わらないようにするため。
+# （allow_patterns は junk_patterns より優先されるので、画像は既定で保持される）
 DEFAULT_CONFIG: dict = {
     "junk_patterns": [
-        "*.url", "*.lnk", "*.webloc",
         "Thumbs.db", "desktop.ini", "ehthumbs.db",
         ".DS_Store", ".AppleDouble", ".LSOverride", "._*",
-        "folder.jpg", "folder.jpeg", "folder.png",
-        "Folder.jpg", "Folder.jpeg", "Folder.png",
-        "AlbumArt*.jpg", "AlbumArt*.png",
-        "*.nfo", "*.sfv", "*.torrent",
+        "*.url", "*.lnk", "*.webloc",
         "ComicInfo.xml", "series.json",
+        "*.nfo", "*.sfv",
+        "*.torrent",
     ],
     "junk_dirs": [
         "__MACOSX", ".git", ".svn",
     ],
-    "allow_patterns": [],
+    "allow_patterns": [
+        "*.jpg", "*.jpeg", "*.jpe", "*.jfif",
+        "*.png", "*.gif", "*.bmp", "*.dib", "*.webp",
+        "*.tif", "*.tiff", "*.avif", "*.heic", "*.heif",
+        "*.svg", "*.svgz",
+        "*.raw", "*.cr2", "*.cr3", "*.nef", "*.nrw",
+        "*.arw", "*.srf", "*.sr2",
+        "*.orf", "*.rw2", "*.dng",
+        "*.pef", "*.ptx", "*.raf",
+    ],
     # "ask"  : 未分類ファイルをユーザーに確認（デフォルト）
     # "keep" : 未分類ファイルを自動保持
     # "junk" : 未分類ファイルを自動削除
