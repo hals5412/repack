@@ -445,6 +445,8 @@ DEFAULT_CONFIG: dict = {
     # "folder" : 同じ共有内の .store-zip-trash フォルダへ退避（デフォルト）
     # "delete" : 削除する（NAS 側のごみ箱が有効な場合だけ選ぶ）
     "network_trash_mode": "folder",
+    # 展開・出力生成に使う一時フォルダの場所（空文字 = システム標準の %TEMP%）
+    "temp_dir": "",
 }
 
 _VALID_UNKNOWN_FILE_ACTIONS = {"ask", "keep", "junk"}
@@ -476,6 +478,7 @@ def load_config(exe_dir: Path) -> dict:
         "force_reprocess_store_zip": DEFAULT_CONFIG["force_reprocess_store_zip"],
         "series_grouping_mode":  DEFAULT_CONFIG["series_grouping_mode"],
         "network_trash_mode":    DEFAULT_CONFIG["network_trash_mode"],
+        "temp_dir":              DEFAULT_CONFIG["temp_dir"],
     }
 
     # ── config.toml ────────────────────────────────────────
@@ -491,7 +494,7 @@ def load_config(exe_dir: Path) -> dict:
                       "preserve_timestamp", "remove_empty_dirs", "parallel_workers", "file_list_limit",
                       "output_format", "rar_recovery_record", "rar_exe_path",
                       "skip_if_same_size", "force_reprocess_store_zip",
-                      "series_grouping_mode", "network_trash_mode"):
+                      "series_grouping_mode", "network_trash_mode", "temp_dir"):
                 if k in cfg:
                     config[k] = cfg[k]
             if "series_grouping_mode" not in cfg and "fuzzy_group_similar_series" in cfg:
@@ -586,6 +589,12 @@ def _normalize_config(config: dict) -> dict:
             normalized[key] = list(DEFAULT_CONFIG[key])
 
     normalized["rar_exe_path"] = str(normalized.get("rar_exe_path", ""))
+
+    temp_dir = str(normalized.get("temp_dir", "") or "")
+    if temp_dir and not Path(temp_dir).is_dir():
+        log(f"警告: temp_dir のフォルダがありません ({temp_dir})。システム標準の一時フォルダを使います。")
+        temp_dir = ""
+    normalized["temp_dir"] = temp_dir
     return normalized
 
 
@@ -1096,7 +1105,7 @@ def _extract_inner_tar(sevenzip: str, extract_dir: Path, work_dir: Path) -> bool
     return ok
 
 
-def _extract_via_temp_copy(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
+def _extract_via_temp_copy(sevenzip: str, archive: Path, dest_dir: Path, temp_parent: str | None = None) -> bool:
     """
     アーカイブをローカル一時フォルダにコピーしてから 7-Zip で展開する。
     UNC パスや角括弧を含むパスで 7-Zip が直接アクセスできない場合のフォールバック。
@@ -1108,7 +1117,7 @@ def _extract_via_temp_copy(sevenzip: str, archive: Path, dest_dir: Path) -> bool
     if real_ext != archive.suffix.lower():
         log(f"  実際のフォーマット: {archive.suffix} → {real_ext}")
     log(f"  ローカル一時コピーを経由して展開します...")
-    with tempfile.TemporaryDirectory(prefix="store_zip_tmp_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="store_zip_tmp_", dir=temp_parent) as tmp_dir:
         safe_name = "archive" + real_ext
         tmp_archive = Path(tmp_dir) / safe_name
         try:
@@ -1820,6 +1829,72 @@ def _finalize_output(
 
 
 # ============================================================
+# 一時領域の空き容量確認
+# ============================================================
+_TEMP_MARGIN_BYTES = 256 * 1024 * 1024
+_temp_cond = threading.Condition()
+_temp_reserved = 0
+
+
+def _temp_parent(config: dict) -> str | None:
+    """一時フォルダを作る場所を返す。None はシステム標準（%TEMP%）。"""
+    return config.get("temp_dir") or None
+
+
+def _estimate_temp_bytes(archive_path: Path, original_size: int) -> int:
+    """
+    展開と出力生成に必要な一時領域の見積もり（展開後サイズ×2 ＋余裕）。
+    ZIP は格納サイズの合計が分かるので正確に、それ以外は元ファイルのサイズで見積もる。
+    """
+    expanded = original_size
+    if archive_path.suffix.lower() in _ZIP_LIKE_EXTENSIONS:
+        try:
+            with open(archive_path, "rb") as fp, zipfile.ZipFile(fp) as zf:
+                expanded = sum(info.file_size for info in zf.infolist())
+        except Exception:
+            pass
+    return expanded * 2 + _TEMP_MARGIN_BYTES
+
+
+def _reserve_temp_space(temp_parent: str | None, need: int) -> bool:
+    """
+    一時領域を need バイト予約する。他のワーカーの予約で足りないだけなら解放を待ち、
+    誰も予約していないのに足りなければ失敗を返す。
+    """
+    global _temp_reserved
+    root = temp_parent or tempfile.gettempdir()
+    waited = False
+    with _temp_cond:
+        while True:
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError as e:
+                log(f"  警告: 一時フォルダの空き容量を確認できません ({e})。確認せずに続けます。")
+                break
+            if free - _temp_reserved >= need:
+                break
+            if _temp_reserved == 0:
+                log_error(f"一時フォルダの空き容量が足りません: {root}")
+                log_error(f"  必要（見積もり） {need / 2**30:.1f} GB / 空き {free / 2**30:.1f} GB")
+                log_error("  config.toml の temp_dir で空きの多いドライブを指定してください。元ファイルは変更しません。")
+                return False
+            if not waited:
+                log(f"  一時フォルダの空き待ち（必要 {need / 2**30:.1f} GB）...")
+                waited = True
+            _temp_cond.wait(timeout=30)
+        _temp_reserved += need
+    return True
+
+
+def _release_temp_space(need: int) -> None:
+    """_reserve_temp_space で予約した分を解放する。"""
+    global _temp_reserved
+    with _temp_cond:
+        _temp_reserved = max(0, _temp_reserved - need)
+        _temp_cond.notify_all()
+
+
+# ============================================================
 # 1ファイルの処理
 # ============================================================
 def process_file(
@@ -1879,80 +1954,89 @@ def process_file(
     original_mtime = st.st_mtime
     original_size  = sum(v.stat().st_size for v in archive_volumes(archive_path))
 
-    with tempfile.TemporaryDirectory(prefix="store_zip_") as tmp_root:
-        tmp_path = Path(tmp_root)
-        extract_dir = tmp_path / "extracted"
-        extract_dir.mkdir()
+    # 展開と出力生成に使う一時領域の空きを確認し、並列処理の他のワーカーと取り合わないよう予約する
+    temp_parent = _temp_parent(config)
+    need = _estimate_temp_bytes(archive_path, original_size)
+    if not _reserve_temp_space(temp_parent, need):
+        return "error"
+    try:
+        with tempfile.TemporaryDirectory(prefix="store_zip_", dir=temp_parent) as tmp_root:
+            tmp_path = Path(tmp_root)
+            extract_dir = tmp_path / "extracted"
+            extract_dir.mkdir()
 
-        # ── 展開 ──────────────────────────────────────────────
-        # ZIP 系形式 → Python zipfile で直接展開（ワイルドカード問題なし）。
-        #              BadZipFile（実体が RAR 等）の場合は一時コピー経由で再試行。
-        #              一時コピー時にマジックバイトで実フォーマットを検出し
-        #              正しい拡張子でコピーすることで -mcp=932 の誤適用を防ぐ。
-        # RAR/7z 等 → 直接 7-Zip で展開（UNC/角括弧パスも問題なし）。
-        ok = False
-        if archive_path.suffix.lower() in _ZIP_LIKE_EXTENSIONS:
-            try:
-                ok = extract_zip_python(archive_path, extract_dir)
-            except zipfile.BadZipFile:
-                log(f"  ZIP として開けません。7-Zip で再試行します...")
-                shutil.rmtree(extract_dir, ignore_errors=True)
-                extract_dir.mkdir(exist_ok=True)
-                ok = _extract_via_temp_copy(sevenzip, archive_path, extract_dir)
-        else:
-            ok = extract_with_7zip(sevenzip, archive_path, extract_dir)
-            if ok and archive_path.suffix.lower() in _SINGLE_STREAM_EXTENSIONS:
-                ok = _extract_inner_tar(sevenzip, extract_dir, tmp_path)
-        if not ok:
-            return "error"
-
-        # ── ゴミ除去 ──────────────────────────────────────────
-        removed = remove_junk_from_dir(extract_dir, config, exe_dir)
-        if removed:
-            log(f"  合計 {removed} 件を削除しました")
-
-        # ── 空チェック ────────────────────────────────────────
-        if not any(f.is_file() for f in extract_dir.rglob("*")):
-            log("  ゴミ除去後にファイルが残りませんでした。元ファイルは変更しません。")
-            return "skipped"
-
-        # ── ルートフォルダ剥がし ──────────────────────────────
-        actual_root = strip_root_folder(extract_dir)
-
-        # ── 出力ファイル生成（一時ファイル）──────────────────
-        output_format = config.get("output_format", "zip")
-        if output_format == "rar":
-            tmp_out = tmp_path / output_path_for(archive_path, ".rar").name
-            if not make_store_rar(
-                rar_exe, actual_root, tmp_out,
-                config.get("rar_recovery_record", 5),
-                original_size,
-            ):
+            # ── 展開 ──────────────────────────────────────────────
+            # ZIP 系形式 → Python zipfile で直接展開（ワイルドカード問題なし）。
+            #              BadZipFile（実体が RAR 等）の場合は一時コピー経由で再試行。
+            #              一時コピー時にマジックバイトで実フォーマットを検出し
+            #              正しい拡張子でコピーすることで -mcp=932 の誤適用を防ぐ。
+            # RAR/7z 等 → 直接 7-Zip で展開（UNC/角括弧パスも問題なし）。
+            ok = False
+            if archive_path.suffix.lower() in _ZIP_LIKE_EXTENSIONS:
+                try:
+                    ok = extract_zip_python(archive_path, extract_dir)
+                except zipfile.BadZipFile:
+                    log(f"  ZIP として開けません。7-Zip で再試行します...")
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                    extract_dir.mkdir(exist_ok=True)
+                    ok = _extract_via_temp_copy(sevenzip, archive_path, extract_dir, temp_parent)
+            else:
+                ok = extract_with_7zip(sevenzip, archive_path, extract_dir)
+                if ok and archive_path.suffix.lower() in _SINGLE_STREAM_EXTENSIONS:
+                    ok = _extract_inner_tar(sevenzip, extract_dir, tmp_path)
+            if not ok:
                 return "error"
-            out_suffix = ".rar"
-        else:
-            tmp_out = tmp_path / output_path_for(archive_path, ".zip").name
-            make_store_zip(actual_root, tmp_out, original_size)
-            out_suffix = ".zip"
 
-        # ── 出力検証（元ファイルを手放す前に必ず確認する）──────
-        if output_format == "rar":
-            ok = verify_store_rar(rar_exe, tmp_out)
-        else:
-            ok = verify_store_zip(tmp_out, actual_root)
-        if not ok:
-            log("  元ファイルは変更しません。")
-            return "error"
+            # ── ゴミ除去 ──────────────────────────────────────────
+            removed = remove_junk_from_dir(extract_dir, config, exe_dir)
+            if removed:
+                log(f"  合計 {removed} 件を削除しました")
 
-        intended_path = output_path_for(archive_path, out_suffix)
-        if (intended_path != archive_path
-                and _skip_duplicate_output(intended_path, tmp_out, archive_path, config)):
-            return "skipped"
+            # ── 空チェック ────────────────────────────────────────
+            if not any(f.is_file() for f in extract_dir.rglob("*")):
+                log("  ゴミ除去後にファイルが残りませんでした。元ファイルは変更しません。")
+                return "skipped"
 
-        # 一時フォルダが消える前に出力先フォルダの作業用ファイルへ移す
-        staging = _stage_output(tmp_out, archive_path.parent)
-        if staging is None:
-            return "error"
+            # ── ルートフォルダ剥がし ──────────────────────────────
+            actual_root = strip_root_folder(extract_dir)
+
+            # ── 出力ファイル生成（一時ファイル）──────────────────
+            output_format = config.get("output_format", "zip")
+            if output_format == "rar":
+                tmp_out = tmp_path / output_path_for(archive_path, ".rar").name
+                if not make_store_rar(
+                    rar_exe, actual_root, tmp_out,
+                    config.get("rar_recovery_record", 5),
+                    original_size,
+                ):
+                    return "error"
+                out_suffix = ".rar"
+            else:
+                tmp_out = tmp_path / output_path_for(archive_path, ".zip").name
+                make_store_zip(actual_root, tmp_out, original_size)
+                out_suffix = ".zip"
+
+            # ── 出力検証（元ファイルを手放す前に必ず確認する）──────
+            if output_format == "rar":
+                ok = verify_store_rar(rar_exe, tmp_out)
+            else:
+                ok = verify_store_zip(tmp_out, actual_root)
+            if not ok:
+                log("  元ファイルは変更しません。")
+                return "error"
+
+            intended_path = output_path_for(archive_path, out_suffix)
+            if (intended_path != archive_path
+                    and _skip_duplicate_output(intended_path, tmp_out, archive_path, config)):
+                return "skipped"
+
+            # 一時フォルダが消える前に出力先フォルダの作業用ファイルへ移す
+            staging = _stage_output(tmp_out, archive_path.parent)
+            if staging is None:
+                return "error"
+
+    finally:
+        _release_temp_space(need)
 
     return _finalize_output(staging, archive_path, intended_path, original_mtime, config)
 
@@ -2003,6 +2087,7 @@ _SETTINGS_DEFS = [
     ("ファイル一覧の表示上限 (0=無制限)",  "file_list_limit",      "int",  None),
     ("RARリカバリーレコード (%)",          "rar_recovery_record",  "int",  None),
     ("rar.exe のパス (空=自動検索)",       "rar_exe_path",         "str",  None),
+    ("一時フォルダ (空=%TEMP%)",           "temp_dir",             "str",  None),
 ]
 
 
@@ -2010,6 +2095,8 @@ def _fmt_val(key: str, value) -> str:
     """メニュー表示用の値文字列を返す。"""
     if key == "rar_exe_path":
         return value if value else "(自動検索)"
+    if key == "temp_dir":
+        return value if value else "(%TEMP%)"
     if key == "network_trash_mode":
         return {
             "folder": "退避フォルダへ移動",
@@ -2144,7 +2231,7 @@ def _settings_menu(exe_dir: Path) -> None:
                     print("  整数を入力してください。")
 
         elif typ == "str":
-            raw = input(f"  {label} (現在: {current!r}、空欄=自動検索): ").strip()
+            raw = input(f"  {label} (現在: {current!r}、空欄で既定に戻す): ").strip()
             config[key] = raw
             changed = True
 
