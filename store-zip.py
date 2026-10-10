@@ -229,8 +229,19 @@ def _find_matching_series_key(existing_keys: list[str], candidate: str) -> str |
     return None
 
 
+_COMPOUND_TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma")
+
+
 def output_path_for(archive_path: Path, out_suffix: str) -> Path:
-    """変換結果の出力予定パス（同名ファイルがある場合の回避前）を返す。"""
+    """
+    変換結果の出力予定パス（同名ファイルがある場合の回避前）を返す。
+    x.tar.gz のような二重拡張子は両方外す（x.tar.zip ではなく x.zip）。
+    """
+    name = archive_path.name
+    lower = name.lower()
+    for suffix in _COMPOUND_TAR_SUFFIXES:
+        if lower.endswith(suffix) and len(name) > len(suffix):
+            return archive_path.with_name(name[:-len(suffix)] + out_suffix)
     return archive_path.with_suffix(out_suffix)
 
 
@@ -766,6 +777,12 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({
 # -mcp=932 が有効な形式（ZIP のファイル名エンコーディング指定）
 _ZIP_LIKE_EXTENSIONS = frozenset({".zip", ".cbz"})
 
+# 単一ストリームの圧縮形式。7-Zip は外側だけを展開するため、
+# 中身が tar ならもう一段展開する（x.tar.gz → x.tar → 中身）。
+_SINGLE_STREAM_EXTENSIONS = frozenset({
+    ".gz", ".tgz", ".bz2", ".tbz2", ".tbz", ".xz", ".txz", ".lzma", ".zst",
+})
+
 # マジックバイト → 実際のフォーマット拡張子
 _FORMAT_SIGNATURES: list[tuple[bytes, str]] = [
     (b"\x52\x61\x72\x21\x1a\x07", ".rar"),  # RAR4 / RAR5
@@ -902,6 +919,31 @@ def extract_zip_python(archive: Path, dest_dir: Path) -> bool:
         log_error(f"ZIP 展開失敗: {e}")
         return False
 
+
+
+def _is_tar_file(path: Path) -> bool:
+    """拡張子 .tar、または ustar マジックを持つファイルなら True。"""
+    if path.suffix.lower() == ".tar":
+        return True
+    try:
+        with open(path, "rb") as f:
+            header = f.read(262)
+        return header[257:262] == b"ustar"
+    except OSError:
+        return False
+
+
+def _extract_inner_tar(sevenzip: str, extract_dir: Path, work_dir: Path) -> bool:
+    """展開結果が tar 1個だけなら、その tar を extract_dir へ展開し直す。"""
+    entries = list(extract_dir.iterdir())
+    if len(entries) != 1 or not entries[0].is_file() or not _is_tar_file(entries[0]):
+        return True
+    inner = work_dir / "inner.tar"
+    shutil.move(str(entries[0]), str(inner))
+    log(f"  内側の tar を展開します: {entries[0].name}")
+    ok = extract_with_7zip(sevenzip, inner, extract_dir)
+    inner.unlink(missing_ok=True)
+    return ok
 
 
 def _extract_via_temp_copy(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
@@ -1658,6 +1700,8 @@ def process_file(
                 ok = _extract_via_temp_copy(sevenzip, archive_path, extract_dir)
         else:
             ok = extract_with_7zip(sevenzip, archive_path, extract_dir)
+            if ok and archive_path.suffix.lower() in _SINGLE_STREAM_EXTENSIONS:
+                ok = _extract_inner_tar(sevenzip, extract_dir, tmp_path)
         if not ok:
             return "error"
 
@@ -1677,7 +1721,7 @@ def process_file(
         # ── 出力ファイル生成（一時ファイル）──────────────────
         output_format = config.get("output_format", "zip")
         if output_format == "rar":
-            tmp_out = tmp_path / (archive_path.stem + ".rar")
+            tmp_out = tmp_path / output_path_for(archive_path, ".rar").name
             if not make_store_rar(
                 rar_exe, actual_root, tmp_out,
                 config.get("rar_recovery_record", 5),
@@ -1686,7 +1730,7 @@ def process_file(
                 return "error"
             out_suffix = ".rar"
         else:
-            tmp_out = tmp_path / (archive_path.stem + ".zip")
+            tmp_out = tmp_path / output_path_for(archive_path, ".zip").name
             make_store_zip(actual_root, tmp_out, original_size)
             out_suffix = ".zip"
 

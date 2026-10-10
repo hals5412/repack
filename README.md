@@ -275,6 +275,8 @@ junk_dirs に一致するフォルダを削除
 | 7-Zip | `.7z` |
 | TAR 系 | `.tar` `.tar.gz` `.tgz` `.tar.bz2` `.tbz2` `.tar.xz` `.txz` |
 
+`.tar.gz` などの圧縮 tar は、中の tar まで展開してから変換します。出力名は二重拡張子を外した名前（`x.tar.gz` → `x.zip`）です。
+
 ---
 
 ## トラブルシューティング
