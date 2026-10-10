@@ -25,6 +25,7 @@ import time
 import traceback
 import json
 import threading
+import atexit
 import ctypes
 import hashlib
 import uuid
@@ -71,16 +72,34 @@ class _TeeWriter:
 
 
 def setup_log_file(exe_dir: Path) -> None:
-    """write_log=true のとき呼び出す。store-zip.log への Tee を設定する。"""
+    """
+    write_log=true のとき呼び出す。stdout と stderr の両方を store-zip.log へ Tee する。
+    終了時にコンソールへ戻してからログファイルを閉じる。
+    """
     log_path = exe_dir / "store-zip.log"
     try:
         lf = open(log_path, "a", encoding="utf-8")
         lf.write(f"\n{'='*60}\n")
         lf.write(f"  session: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
         lf.write(f"{'='*60}\n")
-        sys.stdout = _TeeWriter(sys.stdout, lf)
     except Exception as e:
         print(f"警告: ログファイルを開けません ({e})", flush=True)
+        return
+
+    console_out, console_err = sys.stdout, sys.stderr
+    sys.stdout = _TeeWriter(console_out, lf)
+    sys.stderr = _TeeWriter(console_err, lf)
+
+    def _close_log() -> None:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        sys.stdout, sys.stderr = console_out, console_err
+        lf.close()
+
+    atexit.register(_close_log)
 
 # ── TOML パーサー ────────────────────────────────────────────────────
 try:
