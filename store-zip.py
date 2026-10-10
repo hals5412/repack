@@ -914,6 +914,12 @@ def extract_zip_python(archive: Path, dest_dir: Path) -> bool:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         with zf.open(info) as src, open(target, "wb") as dst:
                             shutil.copyfileobj(src, dst)
+                        # 中のファイルの更新日時を戻す（再パック時に ZIP エントリの日時として使われる）
+                        try:
+                            mtime = time.mktime(info.date_time + (0, 0, -1))
+                            os.utime(target, (mtime, mtime))
+                        except (OverflowError, ValueError, OSError):
+                            pass  # 不正な日時は展開時刻のまま
         return True
     except zipfile.BadZipFile:
         raise  # 呼び出し元が 7-Zip へのフォールバックを処理する（fp は既に閉じ済み）
