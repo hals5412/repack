@@ -644,11 +644,19 @@ def get_file_decision(fname: str, config: dict, exe_dir: Path) -> str:
         if decision is None:
             with _cache_lock:
                 return _session_cache[pattern]
+        if decision == _ALLOW_ONCE:
+            # 入力が得られなかった場合は今回の実行中だけ保持し、decisions.json には残さない
+            with _cache_lock:
+                _session_cache[pattern] = "allow"
+            return "allow"
 
     with _cache_lock:
         _session_cache[pattern] = decision
     save_decision(exe_dir, pattern, decision)
     return decision
+
+
+_ALLOW_ONCE = "allow-once"
 
 
 def _ask_user_for_extension(pattern: str, example_fname: str) -> str | None:
@@ -657,7 +665,8 @@ def _ask_user_for_extension(pattern: str, example_fname: str) -> str | None:
     _output_lock をプロンプト全体（input() 中も含む）で保持するため、
     ユーザーが回答するまで他スレッドの出力はブロックされる。
 
-    戻り値: "allow" / "junk"、またはロック待機中に別スレッドが回答済みなら None
+    戻り値: "allow" / "junk"、入力が得られなければ _ALLOW_ONCE（保存しない）、
+            またはロック待機中に別スレッドが回答済みなら None
     """
     with _output_lock:
         # _output_lock 待機中に別スレッドが同じ拡張子を回答した可能性を確認
@@ -686,9 +695,9 @@ def _ask_user_for_extension(pattern: str, example_fname: str) -> str | None:
             try:
                 choice = input("  選択 [K/D]: ").strip().upper()
             except (EOFError, KeyboardInterrupt):
-                sys.stdout.write(f"  入力なし。今回は保持します: {pattern}\n")
+                sys.stdout.write(f"  入力なし。今回は保持します（判断は保存しません）: {pattern}\n")
                 sys.stdout.flush()
-                return "allow"
+                return _ALLOW_ONCE
 
             if choice in ("K", "KEEP"):
                 return "allow"
