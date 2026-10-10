@@ -18,6 +18,7 @@ import re
 import zipfile
 import tempfile
 import shutil
+import stat
 import subprocess
 import fnmatch
 import time
@@ -932,6 +933,20 @@ def extract_with_7zip(sevenzip: str, archive: Path, dest_dir: Path) -> bool:
 # ============================================================
 # ZIP 系形式を Python の zipfile で直接展開
 # ============================================================
+def _redecode_zip_name(name: str) -> str:
+    """CP437 として読まれた ZIP のファイル名を UTF-8 → CP932 の順で読み直す。"""
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    for enc in ("utf-8", "cp932"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return name  # どちらでも読めなければそのまま使用
+
+
 def _extract_zip_entries(zf: zipfile.ZipFile, dest_dir: Path) -> list[str]:
     """ZipFile の全エントリを dest_dir へ書き出し、同名衝突で別名にした元の名前を返す。"""
     dest_root = dest_dir.resolve()
@@ -940,13 +955,11 @@ def _extract_zip_entries(zf: zipfile.ZipFile, dest_dir: Path) -> list[str]:
     for info in zf.infolist():
         fname = info.filename
 
-        # EFS フラグ (bit 11) がない場合、ファイル名は CP437 バイト列として
-        # 格納されている。日本語 ZIP は CP932 が多いので再デコードを試みる。
+        # EFS フラグ (bit 11) がない場合、zipfile はファイル名を CP437 として読んでいる。
+        # 元のバイト列に戻し、フラグを立てずに UTF-8 で書くツールの ZIP を考えて
+        # UTF-8（厳密）→ CP932（旧日本語 ZIP）の順にデコードを試みる。
         if not (info.flag_bits & 0x800):
-            try:
-                fname = fname.encode("cp437").decode("cp932")
-            except (UnicodeEncodeError, UnicodeDecodeError):
-                pass  # デコード失敗時はそのまま使用
+            fname = _redecode_zip_name(fname)
 
         # パストラバーサル対策
         try:
@@ -1070,6 +1083,24 @@ def _extract_via_temp_copy(sevenzip: str, archive: Path, dest_dir: Path) -> bool
 # ============================================================
 # ゴミ除去
 # ============================================================
+def _remove_tree(target: Path) -> bool:
+    """フォルダを中身ごと削除する。読み取り専用ファイルは書き込み可にして再試行する。"""
+    def _make_writable_and_retry(func, path, _exc):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        except OSError:
+            pass  # 残ったものは最後の存在確認で失敗として扱う
+
+    handler = {"onexc": _make_writable_and_retry} if sys.version_info >= (3, 12) \
+        else {"onerror": _make_writable_and_retry}
+    try:
+        shutil.rmtree(target, **handler)
+    except OSError:
+        pass
+    return not target.exists()
+
+
 def remove_junk_from_dir(extract_dir: Path, config: dict, exe_dir: Path) -> int:
     """
     展開ディレクトリからゴミを除去する。
@@ -1084,12 +1115,12 @@ def remove_junk_from_dir(extract_dir: Path, config: dict, exe_dir: Path) -> int:
         for d in list(dirnames):
             if _matches_any(d, junk_dirs):
                 target = Path(dirpath) / d
-                try:
-                    shutil.rmtree(target, ignore_errors=True)
+                if _remove_tree(target):
                     log(f"  ゴミディレクトリ削除: {d}/")
                     removed += 1
-                except Exception as e:
-                    log(f"  警告: ディレクトリ削除失敗 {d}: {e}")
+                else:
+                    log(f"  警告: ゴミディレクトリを削除できず、中身は通常のファイルとして扱います: {d}/")
+                    continue  # 残った中身は下のファイル判定に回す
                 if d in dirnames:
                     dirnames.remove(d)
 
