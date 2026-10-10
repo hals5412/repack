@@ -1788,12 +1788,17 @@ def _update_toml_value(content: str, key: str, value) -> str:
     elif isinstance(value, int):
         new_val = str(value)
     elif isinstance(value, str):
-        new_val = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        if "'" not in value and "\n" not in value:
+            # Windows パスを書きやすいよう、エスケープ不要のリテラル文字列にする
+            new_val = "'" + value + "'"
+        else:
+            new_val = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
     else:
         return content
+    # 置換文字列をテンプレートとして解釈させない（\\ が \ に戻るのを防ぐ）ため関数で置換する
     new_content, n = re.subn(
         rf'^({re.escape(key)}\s*=\s*).*$',
-        rf'\g<1>{new_val}',
+        lambda m: m.group(1) + new_val,
         content,
         flags=re.MULTILINE,
     )
@@ -1802,12 +1807,22 @@ def _update_toml_value(content: str, key: str, value) -> str:
     return new_content
 
 
-def _save_config_scalars(config_path: Path, config: dict) -> None:
-    """config.toml のスカラー設定のみ更新して保存する。配列・コメントは保持。"""
+def _save_config_scalars(config_path: Path, config: dict) -> bool:
+    """
+    config.toml のスカラー設定のみ更新して保存する。配列・コメントは保持。
+    書き換え後の内容を読み直して、壊れた TOML は保存しない。
+    """
     content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     for _, key, _, _ in _SETTINGS_DEFS:
         content = _update_toml_value(content, key, config.get(key, DEFAULT_CONFIG[key]))
+    if tomllib is not None:
+        try:
+            tomllib.loads(content)
+        except Exception as e:
+            print(f"  保存を中止しました。書き換え後の config.toml が不正になります ({e})")
+            return False
     config_path.write_text(content, encoding="utf-8")
+    return True
 
 
 def _settings_menu(exe_dir: Path) -> None:
@@ -1836,9 +1851,10 @@ def _settings_menu(exe_dir: Path) -> None:
             break
 
         if choice == "s":
-            _save_config_scalars(config_path, config)
-            print(f"保存しました: {config_path}")
-            break
+            if _save_config_scalars(config_path, config):
+                print(f"保存しました: {config_path}")
+                break
+            continue
 
         try:
             idx = int(choice) - 1
