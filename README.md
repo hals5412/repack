@@ -48,8 +48,9 @@
 `install.bat` をダブルクリックすると、以下が自動で行われます。
 
 ```
-[1/4] Python の確認
-[2/4] 必要パッケージのインストール（pyinstaller / send2trash / pywin32 / tomli）
+[1/4] Python（3.11 以上）の確認
+[2/4] .venv を作成し、requirements.txt の固定バージョンのパッケージをインストール
+      （pyinstaller / send2trash / pywin32。システムの Python 環境は変更しない）
 [3/4] store-zip.exe のビルド（dist\ フォルダに生成）
 [4/4] 右クリックメニュー「送る」への登録
 ```
@@ -93,6 +94,9 @@ store-zip/
 ├── store-zip.py              メインスクリプト
 ├── config.toml            設定ファイル（ソース）
 ├── install.bat            インストール用バッチ
+├── requirements.txt       ビルドに使うパッケージ（バージョン固定）
+├── tests/                 自動テスト（python -m unittest discover tests）
+├── .venv/                 install.bat が作る仮想環境（ビルド用）
 ├── LICENSE
 └── dist/
     ├── store-zip.exe         実行ファイル（ビルド後に生成）
@@ -355,15 +359,11 @@ https://www.rarlab.com/ からインストールしてください。`output_for
 ### 2. store-zip フォルダを削除
 
 `store-zip\` フォルダ（`store-zip.py` や `install.bat` があるフォルダ）をまるごと削除してください。
+ビルド用のパッケージは `store-zip\.venv\` に入っているので、フォルダごと消えます。
 
-### 3. インストールされたパッケージの削除（任意）
-
-他のツールで使用していない場合のみ実行してください。
-
-```
-python -m pip uninstall pyinstaller send2trash pywin32 tomli
-```
-
+> 以前の版の install.bat はシステムの Python に `pyinstaller send2trash pywin32 tomli` を入れていました。
+> 他のツールで使っていなければ `python -m pip uninstall pyinstaller send2trash pywin32 tomli` で削除できます。
+>
 > Python 本体・7-Zip はこのツール専用ではないため、アンインストールは任意です。
 
 ---
