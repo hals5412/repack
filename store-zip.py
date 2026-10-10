@@ -454,6 +454,12 @@ _VALID_DUPLICATE_NAME_STYLES = {"counter", "date"}
 _VALID_OUTPUT_FORMATS = {"zip", "rar"}
 _VALID_SERIES_GROUPING_MODES = {"off", "strict", "fuzzy"}
 _VALID_NETWORK_TRASH_MODES = {"folder", "delete"}
+# 整数設定の範囲（None は上限なし）
+_INT_RANGES: dict[str, tuple[int, int | None]] = {
+    "parallel_workers":    (1, 4),
+    "file_list_limit":     (0, None),
+    "rar_recovery_record": (1, 100),
+}
 
 
 # ============================================================
@@ -556,7 +562,13 @@ def _normalize_config(config: dict) -> dict:
 
     for key in ("preserve_timestamp", "remove_empty_dirs", "write_log",
                 "skip_if_same_size", "force_reprocess_store_zip"):
-        normalized[key] = bool(normalized.get(key, DEFAULT_CONFIG[key]))
+        value = normalized.get(key, DEFAULT_CONFIG[key])
+        if not isinstance(value, bool):
+            # "false" のような文字列を bool() すると True になってしまうため受け付けない
+            default = "true" if DEFAULT_CONFIG[key] else "false"
+            log(f"警告: {key} は true / false で指定してください。{default} に戻します。")
+            value = DEFAULT_CONFIG[key]
+        normalized[key] = value
 
     try:
         workers = int(normalized.get("parallel_workers", DEFAULT_CONFIG["parallel_workers"]))
@@ -2128,9 +2140,10 @@ def _update_toml_value(content: str, key: str, value) -> str:
     else:
         return content
     # 置換文字列をテンプレートとして解釈させない（\\ が \ に戻るのを防ぐ）ため関数で置換する
+    # 値（"..." / '...' / その他）と、行末の # コメントを分けて捉え、コメントは残す
     new_content, n = re.subn(
-        rf'^({re.escape(key)}\s*=\s*).*$',
-        lambda m: m.group(1) + new_val,
+        rf'^({re.escape(key)}\s*=\s*)(?:"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\'|[^#\n]*?)([ \t]*#.*)?$',
+        lambda m: m.group(1) + new_val + (m.group(2) or ""),
         content,
         flags=re.MULTILINE,
     )
@@ -2222,13 +2235,18 @@ def _settings_menu(exe_dir: Path) -> None:
             else:
                 try:
                     value = int(raw)
-                    if key == "parallel_workers" and not (1 <= value <= 4):
-                        print("  1 から 4 の範囲で入力してください。")
-                        continue
-                    config[key] = value
-                    changed = True
                 except ValueError:
                     print("  整数を入力してください。")
+                    continue
+                low, high = _INT_RANGES.get(key, (None, None))
+                if (low is not None and value < low) or (high is not None and value > high):
+                    if high is None:
+                        print(f"  {low} 以上で入力してください。")
+                    else:
+                        print(f"  {low} から {high} の範囲で入力してください。")
+                    continue
+                config[key] = value
+                changed = True
 
         elif typ == "str":
             raw = input(f"  {label} (現在: {current!r}、空欄で既定に戻す): ").strip()
