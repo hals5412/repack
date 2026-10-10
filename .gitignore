@@ -21,3 +21,6 @@ release-package/
 
 # venv（install.bat が作成）
 .venv/
+
+# レビュー記録（ローカルのみ・公開しない）
+REVIEW.md
