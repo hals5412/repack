@@ -1,5 +1,5 @@
 """
-store-zip.py v2.0 - 圧縮ファイルを無圧縮ZIPに変換するツール
+store-zip.py - 圧縮ファイルを無圧縮ZIPに変換するツール（バージョンは __version__）
 
 主な機能:
   - ZIP / RAR / 7z / tar.gz など主要形式 → 無圧縮ZIP
@@ -10,6 +10,8 @@ store-zip.py v2.0 - 圧縮ファイルを無圧縮ZIPに変換するツール
   - 元ファイルはゴミ箱へ
   - 文字コード問題に対応（Shift-JIS / UTF-8 / その他）
 """
+
+__version__ = "2.1"
 
 import sys
 import os
@@ -2291,7 +2293,7 @@ def main() -> None:
         exe_dir = Path(__file__).parent
 
     print("=" * 60)
-    print("  store-zip v2.0 - 無圧縮ZIP変換ツール")
+    print(f"  store-zip v{__version__} - 無圧縮ZIP変換ツール")
     print("=" * 60)
     print()
 
